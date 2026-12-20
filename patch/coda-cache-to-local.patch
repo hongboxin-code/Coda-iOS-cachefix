@@ -1,0 +1,109 @@
+diff --git a/Sources/Coda/Core/Player/PlayerService.swift b/Sources/Coda/Core/Player/PlayerService.swift
+index 952f12e..1506f6e 100644
+--- a/Sources/Coda/Core/Player/PlayerService.swift
++++ b/Sources/Coda/Core/Player/PlayerService.swift
+@@ -842,7 +842,10 @@ final class PlayerService: ObservableObject {
+     /// Moves the current song onto its downloaded or cached file at the same
+     /// position. Needs no network; a file that fails to open takes the
+     /// ordinary failure path, which loads the song again without local copies.
+-    private func switchToLocalCopy(_ choice: PlaybackSourceChoice) async {
++    ///
++    /// - Parameter announces: shows the outcome in a toast. The automatic
++    ///   move once a song finishes caching (`streamCacheCompleted`) stays quiet.
++    private func switchToLocalCopy(_ choice: PlaybackSourceChoice, announces: Bool = true) async {
+         guard !isSwitchingAudioQuality, let track = currentTrack else { return }
+         var generation = resolveGeneration
+         isSwitchingAudioQuality = true
+@@ -863,7 +866,7 @@ final class PlayerService: ObservableObject {
+               let url = offlineLease?.url ?? cached?.entry.fileURL else {
+             if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+             if let cached { releaseAudioCacheLease(cached.lease) }
+-            if generation == resolveGeneration, currentTrack?.id == track.id {
++            if generation == resolveGeneration, currentTrack?.id == track.id, announces {
+                 ToastCenter.shared.show(String(localized: "本地文件已不可用"))
+             }
+             return
+@@ -898,6 +901,7 @@ final class PlayerService: ObservableObject {
+         guard generation == resolveGeneration, currentTrack?.id == track.id, case .loaded = loaded else { return }
+         scheduleLyricsResync()
+         persistState()
++        guard announces else { return }
+         let quality = servedQuality.flatMap(AudioQuality.init(rawValue:))
+             .map { AudioQualityOption.unifiedTitle(quality: $0) } ?? String(localized: "未知音质")
+         ToastCenter.shared.show(offlineLease != nil
+@@ -905,6 +909,31 @@ final class PlayerService: ObservableObject {
+             : String(localized: "已切换到已缓存的文件（\(quality)）"))
+     }
+ 
++    /// The song being played from a stream has just been cached whole
++    /// (`StreamingAudioCacheWriter`). The rest of it, and any repeat, plays
++    /// from the cached file instead of the network: playback moves onto it at
++    /// the same position, so what was only "边播边缓存" ends up local.
++    ///
++    /// Skipped when the load it belongs to is gone (another song, a quality
++    /// switch, a pending seek), when the song is a trial, when the file is
++    /// already what plays, and when so little is left that the reload would
++    /// cost more than it saves.
++    private func streamCacheCompleted(trackID: Int, generation: Int) {
++        guard generation == resolveGeneration,
++              currentTrack?.id == trackID,
++              !isTrial,
++              !isSwitchingAudioQuality,
++              !autoMixStatus.isActive,
++              pendingSeek == nil,
++              currentAudioURL?.isFileURL == false,
++              SettingsManager.shared.enableAudioCache else { return }
++        let remaining = duration > 0 ? duration - livePlaybackTime : .infinity
++        guard remaining > 10 else { return }
++        PlaybackDiagnostics.note("cache \(trackID) complete at=\(Int(livePlaybackTime)) "
++            + "remaining=\(Int(remaining.isFinite ? remaining : -1)) -> switching to the cached file")
++        Task { await switchToLocalCopy(.cached, announces: false) }
++    }
++
+     /// The source and tier a switch asks, when it is not the platform's own
+     /// stream: a chosen platform, or the source serving a gray track.
+     private func replacementTarget(_ choice: PlaybackSourceChoice?) -> (AudioSourceID, AudioQuality)? {
+@@ -1973,6 +2002,8 @@ final class PlayerService: ObservableObject {
+         let installationID = engineInstallationID
+         let sourceID = currentExternalSourceID
+         if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial, !ContentDecryption.isEncrypted(remoteURL) {
++            let cacheWriterGeneration = generation
++            let cacheWriterTrackID = track.id
+             let writer = await StreamingAudioCacheWriter.make(
+                 url: remoteURL, track: track,
+                 requestedQuality: SettingsManager.shared.alwaysHighestAudioQuality
+@@ -1981,7 +2012,10 @@ final class PlayerService: ObservableObject {
+                 servedQuality: servedQuality,
+                 source: externalSource.map(AudioCacheSource.external) ?? .netease,
+                 servedBitrate: externalSource == nil ? nil : externalBitrate,
+-                origin: streamOrigin)
++                origin: streamOrigin,
++                onCommitted: { [weak self] in
++                    self?.streamCacheCompleted(trackID: cacheWriterTrackID, generation: cacheWriterGeneration)
++                })
+             guard generation == resolveGeneration, installationID == engineInstallationID else {
+                 writer?.cancel()
+                 return .superseded
+@@ -6,9 +6,13 @@ final class StreamingAudioCacheWriter {
+ 
+     private init(file: StreamingAudioCacheFile) { self.file = file }
+ 
++    /// - Parameter onCommitted: called on the main actor once the whole file is
++    ///   in the cache (`AudioCache` already holds the completed entry), so the
++    ///   song playing from this stream can move onto the cached file.
+     static func make(url: URL, track: Track, requestedQuality: String, servedQuality: String?,
+                      source: AudioCacheSource, servedBitrate: Int? = nil,
+-                     origin: AudioCacheOrigin = AudioCacheOrigin()) async -> StreamingAudioCacheWriter? {
++                     origin: AudioCacheOrigin = AudioCacheOrigin(),
++                     onCommitted: (@MainActor @Sendable () -> Void)? = nil) async -> StreamingAudioCacheWriter? {
+         let cache = AudioCache.shared
+         let limit = await SettingsManager.shared.effectiveAudioCacheSizeMB()
+         guard SettingsManager.shared.enableAudioCache, limit > 0 else { return nil }
+@@ -34,6 +38,7 @@ final class StreamingAudioCacheWriter {
+                             case .retained(_, let lease):
+                                 try? await cache.release(lease)
+                                 await QueuePrefetcher.keepPlaybackData(track: track)
++                                onCommitted?()
+                             case .deferredDiscard, .rejectedForCurrentLimit:
+                                 try? await cache.discard(session)
+                             }

@@ -1,0 +1,103 @@
+name: Build unsigned IPA
+
+# 拉上游 Coda 固定提交 → 打「缓存完成后自动切本地文件播放」补丁 → 云端 macOS 编未签名 IPA。
+# 产物：workflow artifact + release（ipa-latest）里的 .ipa，用爱思助手 / AltStore / ESign 自签安装。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_URL: https://github.com/Wow-CaiCai/Coda.git
+  UPSTREAM_SHA: 1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c
+  SRC: ${{ github.workspace }}/upstream
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream at the pinned commit
+        run: |
+          set -euxo pipefail
+          git clone --no-checkout "$UPSTREAM_URL" "$SRC"
+          git -C "$SRC" checkout --detach "$UPSTREAM_SHA"
+          git -C "$SRC" log -1 --oneline
+
+      - name: Apply cache fix
+        run: |
+          set -euxo pipefail
+          PATCH="$GITHUB_WORKSPACE/patch/coda-cache-to-local.patch"
+          git -C "$SRC" apply --check "$PATCH"
+          git -C "$SRC" apply "$PATCH"
+          git -C "$SRC" diff --stat
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_26.3.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            echo "::notice::Xcode 26.3 not on this runner; using the image default."
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          VERSION="$(awk -F= '/^MARKETING_VERSION/ { gsub(/[ \t]/,"",$2); print $2 }' 'Sources/iOS&iPadOS/Config/Shared.xcconfig')"
+          echo "VERSION=${VERSION:-0.0.0}" >> "$GITHUB_ENV"
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$SRC/.dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -120
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$SRC/.dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          [ -d "$APP" ] || { echo "::error::CodaIOS.app not found"; ls -R "$SRC/.dd/Build/Products" || true; exit 1; }
+          rm -rf "$RUNNER_TEMP/payload"
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Coda-iOS-${VERSION}-cachefix-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE"/*.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-${{ env.VERSION }}-cachefix-unsigned
+          path: Coda-iOS-${{ env.VERSION }}-cachefix-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete ipa-latest --yes --cleanup-tag || true
+          gh release create ipa-latest "Coda-iOS-${VERSION}-cachefix-unsigned.ipa" \
+            --title "Coda iOS ${VERSION} + 缓存自动切本地（未签名）" \
+            --notes "基于 Wow-CaiCai/Coda@${UPSTREAM_SHA} 打补丁编译，补丁见 patch/coda-cache-to-local.patch。未签名，需自签安装。"
+
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tail -200 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.txt" 2>/dev/null || echo "no build log" > "$RUNNER_TEMP/tail.txt"
+          gh release delete build-failed --yes --cleanup-tag || true
+          gh release create build-failed --title "build failed" --notes-file "$RUNNER_TEMP/tail.txt" || true
