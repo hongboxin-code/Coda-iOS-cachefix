@@ -1,6 +1,7 @@
 name: Build unsigned IPA
 
-# 拉上游 Coda 固定提交 → 打「缓存完成后自动切本地文件播放」补丁 → 云端 macOS 编未签名 IPA。
+# 拉上游 Coda 固定提交 → 直接编未签名 IPA（不含「缓存完成后自动切本地」补丁）。
+# 已退回打补丁之前：代码与 Release 里的 IPA 一致，未做任何修改。
 # 产物：workflow artifact + release（ipa-latest）里的 .ipa，用爱思助手 / AltStore / ESign 自签安装。
 
 on:
@@ -34,14 +35,6 @@ jobs:
           git -C "$SRC" checkout --detach "$UPSTREAM_SHA"
           git -C "$SRC" log -1 --oneline
 
-      - name: Apply cache fix
-        run: |
-          set -euxo pipefail
-          PATCH="$GITHUB_WORKSPACE/patch/coda-cache-to-local.patch"
-          git -C "$SRC" apply --check "$PATCH"
-          git -C "$SRC" apply "$PATCH"
-          git -C "$SRC" diff --stat
-
       - name: Select Xcode
         run: |
           set -euo pipefail
@@ -73,13 +66,13 @@ jobs:
           rm -rf "$RUNNER_TEMP/payload"
           mkdir -p "$RUNNER_TEMP/payload/Payload"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Coda-iOS-${VERSION}-cachefix-unsigned.ipa" Payload)
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Coda-iOS-${VERSION}-unsigned.ipa" Payload)
           ls -lh "$GITHUB_WORKSPACE"/*.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Coda-iOS-${{ env.VERSION }}-cachefix-unsigned
-          path: Coda-iOS-${{ env.VERSION }}-cachefix-unsigned.ipa
+          name: Coda-iOS-${{ env.VERSION }}-unsigned
+          path: Coda-iOS-${{ env.VERSION }}-unsigned.ipa
           if-no-files-found: error
           retention-days: 90
 
@@ -89,9 +82,9 @@ jobs:
         run: |
           set -euo pipefail
           gh release delete ipa-latest --yes --cleanup-tag || true
-          gh release create ipa-latest "Coda-iOS-${VERSION}-cachefix-unsigned.ipa" \
-            --title "Coda iOS ${VERSION} + 缓存自动切本地（未签名）" \
-            --notes "基于 Wow-CaiCai/Coda@${UPSTREAM_SHA} 打补丁编译，补丁见 patch/coda-cache-to-local.patch。未签名，需自签安装。"
+          gh release create ipa-latest "Coda-iOS-${VERSION}-unsigned.ipa" \
+            --title "Coda iOS ${VERSION}（未签名）" \
+            --notes "基于 Wow-CaiCai/Coda@${UPSTREAM_SHA} 原样编译，未打补丁。未签名，需自签安装。"
 
       - name: Report failure
         if: failure()
