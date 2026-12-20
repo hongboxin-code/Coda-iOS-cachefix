@@ -84,6 +84,10 @@ index 952f12e..1506f6e 100644
              guard generation == resolveGeneration, installationID == engineInstallationID else {
                  writer?.cancel()
                  return .superseded
+diff --git a/Sources/Coda/Core/Player/StreamingAudioCacheWriter.swift b/Sources/Coda/Core/Player/StreamingAudioCacheWriter.swift
+index 05d0ff4..40f53c3 100644
+--- a/Sources/Coda/Core/Player/StreamingAudioCacheWriter.swift
++++ b/Sources/Coda/Core/Player/StreamingAudioCacheWriter.swift
 @@ -6,9 +6,13 @@ final class StreamingAudioCacheWriter {
  
      private init(file: StreamingAudioCacheFile) { self.file = file }
